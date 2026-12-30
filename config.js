@@ -9,14 +9,9 @@ window.SVOYA_CONFIG = {
     appId: "1:426298866230:web:2464151383b875205d7697",
     measurementId: "G-X26BYBK3L6"
   },
-  storageBackend: "auto",
   supabase: {
-    url: "",
-    anonKey: "",
+    url: "https://zfaydgthbhvcwvyixlzz.supabase.co",
+    anonKey: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InpmYXlkZ3RoYmh2Y3d2eWl4bHp6Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTg2Mjk0MTAsImV4cCI6MjExNDIwNTQxMH0.UVnsB4fnAnNW2OenKhWhdnddCyeOCivi-Piz0bM1ptM",
     bucket: "svoya-media"
-  },
-  defaults: {
-    voiceEnabled: false,
-    tamadaEnabled: true
   }
 };
