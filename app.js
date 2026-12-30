@@ -112,7 +112,7 @@
       id: 'pack_default_30',
       title: 'Вечеринка — Старт 3.0',
       description: 'Готовый стартовый набор: 2 раунда, примеры Кота в мешке, Аукциона и Блица.',
-      updatedAt: Date.now(),
+      updatedAt: 0,
       rounds: [
         {
           id: 'r1',
@@ -262,7 +262,12 @@
     };
     try {
       const saved = JSON.parse(safeGetLS(LS.storageCfg, '{}'));
-      return { ...base, ...saved };
+      return {
+        backend: saved.backend || base.backend,
+        supabaseUrl: saved.supabaseUrl || base.supabaseUrl,
+        supabaseAnonKey: saved.supabaseAnonKey || base.supabaseAnonKey,
+        supabaseBucket: saved.supabaseBucket || base.supabaseBucket
+      };
     } catch { return { ...base }; }
   }
 
@@ -280,6 +285,12 @@
     onlineMode: false,
     connected: false,
     fbError: '',
+    userPacksRef: null,
+    userPacksUnsub: null,
+    userPacksSyncedUid: null,
+    cloudSyncText: '',
+    isSyncingCloud: false,
+    recentlyDeletedIds: new Set(),
     // Local sync channel
     bc: ('BroadcastChannel' in window) ? new BroadcastChannel('svoya_igra_30') : null,
     // Active room
@@ -293,6 +304,8 @@
     playerName: '',
     // TV state
     tvUnlocked: false,
+    _lastTvTamadaSeq: 0,
+    _lastTvQrCode: '',
     lastMediaCmdSeq: 0,
     lastHostMediaKey: '',
     lastTvMediaKey: '',
@@ -524,8 +537,19 @@
 
       if (state.auth) {
         state.auth.onAuthStateChanged((user) => {
+          const prevUid = state.user?.uid || null;
           state.user = user || null;
-          updateAuthUI();
+          if (state.user) {
+            updateAuthUI();
+            if (state.user.uid !== prevUid || state.userPacksSyncedUid !== state.user.uid) {
+              syncUserPacksWithCloud(state.user);
+            }
+          } else {
+            unsubscribeUserPacks();
+            state.userPacksSyncedUid = null;
+            state.cloudSyncText = '';
+            updateAuthUI();
+          }
         });
       }
     } catch (e) {
@@ -546,7 +570,8 @@
       card.textContent = 'Статус: локальный режим (Firebase отключён).';
       logoutBtn?.classList.add('hidden');
     } else if (state.user) {
-      card.textContent = `Вход выполнен: ${state.user.email || state.user.uid}`;
+      const syncNote = state.cloudSyncText ? ` · ${state.cloudSyncText}` : '';
+      card.textContent = `Вход выполнен: ${state.user.email || state.user.uid}${syncNote}`;
       logoutBtn?.classList.remove('hidden');
     } else {
       card.textContent = 'Статус: Firebase онлайн. Вход нужен только для личных облачных паков (комнаты работают и без него).';
@@ -766,6 +791,7 @@
       id: pack.id,
       title: pack.title,
       description: pack.description || '',
+      updatedAt: Number(pack.updatedAt) || 0,
       rounds: (pack.rounds || []).map((r) => ({
         id: r.id,
         title: r.title,
@@ -1516,13 +1542,11 @@
     // Remote media command
     if (room.mediaCmd && room.mediaCmd.seq && room.mediaCmd.seq !== state.lastMediaCmdSeq && mediaEl && typeof mediaEl.play === 'function') {
       state.lastMediaCmdSeq = room.mediaCmd.seq;
-      {
-        if (room.mediaCmd.action === 'play') mediaEl.play().catch(() => {});
-        else if (room.mediaCmd.action === 'pause') mediaEl.pause();
-        else if (room.mediaCmd.action === 'restart') {
-          mediaEl.currentTime = Number(active.media?.startSec) || 0;
-          mediaEl.play().catch(() => {});
-        }
+      if (room.mediaCmd.action === 'play') mediaEl.play().catch(() => {});
+      else if (room.mediaCmd.action === 'pause') mediaEl.pause();
+      else if (room.mediaCmd.action === 'restart') {
+        mediaEl.currentTime = Number(active.media?.startSec) || 0;
+        mediaEl.play().catch(() => {});
       }
     }
 
@@ -1687,9 +1711,275 @@
     }
   }
 
+  // ---------------- CLOUD PACKS SYNC ----------------
+  function toArray(val) {
+    if (Array.isArray(val)) return val.filter(Boolean);
+    if (val && typeof val === 'object') return Object.values(val).filter(Boolean);
+    return [];
+  }
+
+  function isUntouchedDefaultPack(pack) {
+    return !!pack && pack.id === 'pack_default_30' && !(Number(pack.updatedAt) > 0);
+  }
+
+  function normalizePack(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const rounds = toArray(raw.rounds).map((r) => ({
+      ...r,
+      id: r.id || uid('rnd'),
+      title: r.title || 'Раунд',
+      categories: toArray(r.categories).map((c) => ({
+        ...c,
+        id: c.id || uid('cat'),
+        title: c.title || 'Тема',
+        questions: toArray(c.questions).map((q) => ({
+          ...q,
+          id: q.id || uid('q'),
+          points: Number(q.points) || 100,
+          type: q.type || 'normal',
+          noPenalty: !!q.noPenalty,
+          timerSec: Number(q.timerSec) || 0,
+          text: q.text || '',
+          answer: q.answer || '',
+          altAnswers: q.altAnswers || '',
+          hint: q.hint || '',
+          note: q.note || '',
+          karaoke: q.karaoke || '',
+          media: q.media || null,
+          answerMedia: q.answerMedia || null
+        }))
+      }))
+    }));
+    return {
+      ...raw,
+      id: raw.id || uid('pack'),
+      title: raw.title || 'Без названия',
+      description: raw.description || '',
+      updatedAt: Number(raw.updatedAt) || 0,
+      rounds
+    };
+  }
+
+  function countLocalOnlyMedia(pack) {
+    let count = 0;
+    toArray(pack?.rounds).forEach((r) => toArray(r.categories).forEach((c) => toArray(c.questions).forEach((q) => {
+      if (q.media && q.media.id && !q.media.url) count++;
+      if (q.answerMedia && q.answerMedia.id && !q.answerMedia.url) count++;
+    })));
+    return count;
+  }
+
+  function markPackRecentlyDeleted(packId) {
+    if (!packId) return;
+    state.recentlyDeletedIds.add(packId);
+    setTimeout(() => state.recentlyDeletedIds.delete(packId), 15000);
+  }
+
+  function getActiveUser() {
+    return state.user || state.auth?.currentUser || null;
+  }
+
+  async function savePackToCloud(pack, opts = {}) {
+    const user = getActiveUser();
+    if (!state.onlineMode || !state.db || !user || !pack || !pack.id) return false;
+    try {
+      const copy = clone(pack);
+      if (!opts.keepUpdatedAt) copy.updatedAt = Number(copy.updatedAt) || Date.now();
+      await state.db.ref(`userPacks/${user.uid}/${copy.id}`).set(packForRoom(copy));
+      if (!opts.silent) toast('Пак сохранён в облако!');
+      return true;
+    } catch (e) {
+      handleFbError(e);
+      return false;
+    }
+  }
+
+  async function deletePackFromCloud(packId) {
+    const user = getActiveUser();
+    if (!state.onlineMode || !state.db || !user || !packId) return false;
+    try {
+      await state.db.ref(`userPacks/${user.uid}/${packId}`).remove();
+      return true;
+    } catch (e) {
+      handleFbError(e);
+      return false;
+    }
+  }
+
+  function unsubscribeUserPacks() {
+    if (state.userPacksUnsub) {
+      try { state.userPacksUnsub(); } catch { /* ignore */ }
+      state.userPacksUnsub = null;
+    }
+    state.userPacksRef = null;
+  }
+
+  function chooseBestActivePackId(wasUntouchedDefault) {
+    if (!state.packs.length) return '';
+    const exists = state.packs.some((p) => p.id === state.activePackId);
+    if (exists && !wasUntouchedDefault) return state.activePackId;
+    const candidates = state.packs.filter((p) => !isUntouchedDefaultPack(p));
+    if (candidates.length) {
+      candidates.sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+      return candidates[0].id;
+    }
+    return state.packs[0].id;
+  }
+
+  function applyCloudPacksSnapshot(cloudObj) {
+    const cloudList = Object.values(cloudObj || {})
+      .map(normalizePack)
+      .filter((p) => p && !state.recentlyDeletedIds.has(p.id));
+    state.cloudSyncText = `☁ в облаке: ${cloudList.length}`;
+    updateAuthUI();
+
+    const activeBefore = state.packs.find((p) => p.id === state.activePackId);
+    const wasUntouchedDefault = isUntouchedDefaultPack(activeBefore);
+    let changed = false;
+
+    cloudList.forEach((cp) => {
+      const idx = state.packs.findIndex((p) => p.id === cp.id);
+      if (idx === -1) {
+        state.packs.unshift(cp);
+        changed = true;
+      } else {
+        const lp = state.packs[idx];
+        const cloudTs = Number(cp.updatedAt) || 0;
+        const localTs = Number(lp.updatedAt) || 0;
+        if (cloudTs > localTs || (isUntouchedDefaultPack(lp) && !isUntouchedDefaultPack(cp))) {
+          state.packs[idx] = cp;
+          changed = true;
+        }
+      }
+    });
+
+    if (changed) {
+      state.activePackId = chooseBestActivePackId(wasUntouchedDefault);
+      safeSetLS(LS.activePackId, state.activePackId);
+      saveLocalPacks(state.packs);
+      updateHomeLabels();
+      const libOpen = $('libraryModal') && !$('libraryModal').classList.contains('hidden');
+      if (libOpen && state.libTab === 'local') renderLibraryLocal();
+    }
+  }
+
+  function subscribeUserPacks(uidStr) {
+    unsubscribeUserPacks();
+    if (!state.onlineMode || !state.db || !uidStr) return;
+    const ref = state.db.ref(`userPacks/${uidStr}`);
+    state.userPacksRef = ref;
+    const handler = (snap) => {
+      const user = getActiveUser();
+      if (!user || user.uid !== uidStr) return;
+      applyCloudPacksSnapshot(snap.val() || {});
+    };
+    const errHandler = (err) => console.warn('userPacks sync error:', err);
+    ref.on('value', handler, errHandler);
+    state.userPacksUnsub = () => ref.off('value', handler);
+  }
+
+  async function syncUserPacksWithCloud(userObj) {
+    const user = userObj || getActiveUser();
+    if (!state.onlineMode || !state.db || !user || state.isSyncingCloud) return;
+    const uidStr = user.uid;
+    state.isSyncingCloud = true;
+    state.cloudSyncText = 'синхронизация…';
+    updateAuthUI();
+
+    try {
+      const snap = await state.db.ref(`userPacks/${uidStr}`).once('value');
+      if (getActiveUser()?.uid !== uidStr) return;
+
+      const cloudObj = snap.val() || {};
+      const cloudMap = new Map();
+      Object.values(cloudObj).forEach((raw) => {
+        const np = normalizePack(raw);
+        if (np && !state.recentlyDeletedIds.has(np.id)) cloudMap.set(np.id, np);
+      });
+
+      const activeBefore = state.packs.find((p) => p.id === state.activePackId);
+      const wasUntouchedDefault = isUntouchedDefaultPack(activeBefore);
+
+      let downloaded = 0;
+      let updatedLocal = 0;
+      const toUpload = [];
+
+      // Pull cloud packs into local (or queue newer local version for upload)
+      cloudMap.forEach((cp, id) => {
+        const idx = state.packs.findIndex((p) => p.id === id);
+        if (idx === -1) {
+          state.packs.unshift(cp);
+          downloaded++;
+        } else {
+          const lp = state.packs[idx];
+          const cloudTs = Number(cp.updatedAt) || 0;
+          const localTs = Number(lp.updatedAt) || 0;
+          if (cloudTs > localTs || (isUntouchedDefaultPack(lp) && !isUntouchedDefaultPack(cp))) {
+            state.packs[idx] = cp;
+            updatedLocal++;
+          } else if (localTs > cloudTs && !isUntouchedDefaultPack(lp)) {
+            toUpload.push(lp);
+          }
+        }
+      });
+
+      // Push local-only non-default packs up to cloud
+      state.packs.forEach((lp) => {
+        if (!cloudMap.has(lp.id) && !isUntouchedDefaultPack(lp) && !state.recentlyDeletedIds.has(lp.id)) {
+          toUpload.push(lp);
+        }
+      });
+
+      if (downloaded || updatedLocal || wasUntouchedDefault) {
+        state.activePackId = chooseBestActivePackId(wasUntouchedDefault);
+        safeSetLS(LS.activePackId, state.activePackId);
+        saveLocalPacks(state.packs);
+      }
+
+      let uploaded = 0;
+      for (const lp of toUpload) {
+        const ok = await savePackToCloud(lp, { silent: true, keepUpdatedAt: true });
+        if (ok) {
+          uploaded++;
+          cloudMap.set(lp.id, lp);
+        }
+      }
+
+      state.userPacksSyncedUid = uidStr;
+      state.cloudSyncText = `☁ в облаке: ${cloudMap.size}`;
+      updateAuthUI();
+      updateHomeLabels();
+
+      const libOpen = $('libraryModal') && !$('libraryModal').classList.contains('hidden');
+      if (libOpen) {
+        if (state.libTab === 'local') renderLibraryLocal();
+        else if (state.libTab === 'cloud') renderLibraryCloud();
+      }
+
+      if (downloaded || updatedLocal || uploaded) {
+        const parts = [];
+        if (downloaded + updatedLocal > 0) parts.push(`загружено: ${downloaded + updatedLocal}`);
+        if (uploaded > 0) parts.push(`отправлено: ${uploaded}`);
+        toast(`☁ Облако синхронизировано (${parts.join(', ')})`, 4000);
+      }
+
+      subscribeUserPacks(uidStr);
+    } catch (e) {
+      handleFbError(e);
+      state.cloudSyncText = 'ошибка синхронизации';
+      updateAuthUI();
+    } finally {
+      state.isSyncingCloud = false;
+    }
+  }
+
   // ---------------- PACK LIBRARY ----------------
   function openLibrary() {
     $('libraryModal').classList.remove('hidden');
+    const user = getActiveUser();
+    if (state.onlineMode && state.db && user && !state.userPacksRef && !state.isSyncingCloud) {
+      syncUserPacksWithCloud(user);
+    }
     switchLibTab(state.libTab || 'local');
   }
 
@@ -1734,23 +2024,30 @@
       item.querySelector('[data-act="use"]').onclick = () => selectActivePack(pack.id);
       item.querySelector('[data-act="edit"]').onclick = () => { $('libraryModal').classList.add('hidden'); openEditor(pack); };
       item.querySelector('[data-act="share"]').onclick = () => sharePackToCloud(pack);
-      item.querySelector('[data-act="dup"]').onclick = () => {
+      item.querySelector('[data-act="dup"]').onclick = async () => {
         const copy = clone(pack);
         copy.id = uid('pack');
         copy.title = `${pack.title} (копия)`;
         copy.updatedAt = Date.now();
         state.packs.unshift(copy);
         saveLocalPacks(state.packs);
+        if (state.onlineMode && state.db && getActiveUser()) {
+          await savePackToCloud(copy, { silent: true, keepUpdatedAt: true });
+        }
         renderLibraryLocal();
         toast('Пак продублирован');
       };
-      item.querySelector('[data-act="del"]').onclick = () => {
+      item.querySelector('[data-act="del"]').onclick = async () => {
         if (state.packs.length <= 1) return toast('Нельзя удалить последний пак.');
         if (!confirm(`Удалить пак «${pack.title}»?`)) return;
+        markPackRecentlyDeleted(pack.id);
         state.packs = state.packs.filter((p) => p.id !== pack.id);
         if (state.activePackId === pack.id) state.activePackId = state.packs[0].id;
         safeSetLS(LS.activePackId, state.activePackId);
         saveLocalPacks(state.packs);
+        if (state.onlineMode && state.db && getActiveUser()) {
+          await deletePackFromCloud(pack.id);
+        }
         renderLibraryLocal();
         updateHomeLabels();
       };
@@ -1784,9 +2081,14 @@
     try {
       const snap = await state.db.ref(`userPacks/${state.user.uid}`).once('value');
       const data = snap.val() || {};
-      const list = Object.values(data);
+      const list = Object.values(data)
+        .map(normalizePack)
+        .filter(Boolean)
+        .sort((a, b) => (Number(b.updatedAt) || 0) - (Number(a.updatedAt) || 0));
+      state.cloudSyncText = `☁ в облаке: ${list.length}`;
+      updateAuthUI();
       if (!list.length) {
-        wrap.innerHTML = '<div class="muted-empty">В твоём облаке пока нет паков. Нажми «☁ В облако» в редакторе.</div>';
+        wrap.innerHTML = '<div class="muted-empty">В твоём облаке пока нет паков. Сохрани любой пак в редакторе — он загрузится сюда автоматически.</div>';
         return;
       }
       wrap.innerHTML = '';
@@ -1795,19 +2097,31 @@
         const item = document.createElement('div');
         item.className = 'lib-item';
         item.innerHTML = `
-          <div class="lib-item-main"><b>${esc(pack.title)}</b><small>${st.rounds} раунд. · ${st.questions} заданий</small></div>
+          <div class="lib-item-main"><b>${esc(pack.title)}</b><small>${st.rounds} раунд. · ${st.questions} заданий · медиа: ${st.media}</small></div>
           <div class="lib-item-actions">
             <button class="btn btn-primary btn-small" data-act="load">Скачать себе</button>
             <button class="btn btn-ghost btn-small" data-act="del">🗑</button>
           </div>
         `;
         item.querySelector('[data-act="load"]').onclick = () => {
-          upsertLocalPack(clone(pack));
-          toast(`Пак «${pack.title}» добавлен в локальные!`);
+          upsertLocalPack(clone(pack), { keepUpdatedAt: true });
+          toast(`Пак «${pack.title}» выбран и обновлён локально!`);
         };
         item.querySelector('[data-act="del"]').onclick = async () => {
-          await state.db.ref(`userPacks/${state.user.uid}/${pack.id}`).remove();
-          renderLibraryCloud();
+          if (!confirm(`Удалить пак «${pack.title}» из облака?`)) return;
+          markPackRecentlyDeleted(pack.id);
+          const ok = await deletePackFromCloud(pack.id);
+          if (ok) {
+            if (state.packs.length > 1 && state.packs.some((p) => p.id === pack.id)) {
+              state.packs = state.packs.filter((p) => p.id !== pack.id);
+              if (state.activePackId === pack.id) state.activePackId = state.packs[0].id;
+              safeSetLS(LS.activePackId, state.activePackId);
+              saveLocalPacks(state.packs);
+              updateHomeLabels();
+            }
+            toast(`Пак «${pack.title}» удалён из облака.`);
+            renderLibraryCloud();
+          }
         };
         wrap.appendChild(item);
       });
@@ -1837,33 +2151,55 @@
     try {
       const snap = await state.db.ref(`sharedPacks/${code}`).once('value');
       if (!snap.exists()) return toast('Пак с таким кодом не найден.');
-      const pack = snap.val();
+      const pack = normalizePack(snap.val());
+      if (!pack) return toast('Пак повреждён или имеет неверный формат.');
       pack.id = uid('pack');
       upsertLocalPack(pack);
+      if (state.onlineMode && state.db && getActiveUser()) {
+        await savePackToCloud(pack, { silent: true, keepUpdatedAt: true });
+      }
       switchLibTab('local');
       toast(`Загружен пак «${pack.title}»!`);
     } catch (e) { handleFbError(e); }
   }
 
-  function upsertLocalPack(pack) {
+  function upsertLocalPack(pack, opts = {}) {
+    if (!pack) return;
     const idx = state.packs.findIndex((p) => p.id === pack.id);
-    pack.updatedAt = Date.now();
+    if (!opts.keepUpdatedAt) pack.updatedAt = Date.now();
     if (idx >= 0) state.packs[idx] = pack;
     else state.packs.unshift(pack);
-    state.activePackId = pack.id;
-    safeSetLS(LS.activePackId, pack.id);
+    if (opts.activate !== false) {
+      state.activePackId = pack.id;
+      safeSetLS(LS.activePackId, pack.id);
+    }
     saveLocalPacks(state.packs);
     updateHomeLabels();
   }
 
   // ---------------- MEDIA UPLOAD ----------------
+  function detectKindFromUrlOrName(str, fallback = 'image') {
+    const clean = String(str || '').split(/[?#]/)[0].toLowerCase();
+    if (/\.(mp4|webm|mov|m4v|mkv|ogv)$/.test(clean)) return 'video';
+    if (/\.(mp3|wav|ogg|m4a|aac|flac|opus)$/.test(clean)) return 'audio';
+    if (/\.(png|jpe?g|gif|webp|svg|bmp|avif)$/.test(clean)) return 'image';
+    return fallback;
+  }
+
   async function uploadMediaFile(file) {
     const cfg = getStorageCfg();
-    const kind = file.type.startsWith('video/') ? 'video' : file.type.startsWith('audio/') ? 'audio' : 'image';
+    const kind = file.type.startsWith('video/')
+      ? 'video'
+      : file.type.startsWith('audio/')
+        ? 'audio'
+        : file.type.startsWith('image/')
+          ? 'image'
+          : detectKindFromUrlOrName(file.name, 'image');
     const wantSb = (cfg.backend === 'supabase' || cfg.backend === 'auto') && cfg.supabaseUrl && cfg.supabaseAnonKey;
     if (wantSb) {
       try {
-        const ext = (file.name.split('.').pop() || 'bin').toLowerCase();
+        const rawExt = file.name && file.name.includes('.') ? file.name.split('.').pop() : 'bin';
+        const ext = rawExt.toLowerCase().replace(/[^a-z0-9]/g, '') || 'bin';
         const path = `${uid('f')}.${ext}`;
         const bucket = cfg.supabaseBucket || 'svoya-media';
         const base = cfg.supabaseUrl.replace(/\/$/, '');
@@ -1872,15 +2208,19 @@
           headers: {
             Authorization: `Bearer ${cfg.supabaseAnonKey}`,
             apikey: cfg.supabaseAnonKey,
+            'x-upsert': 'true',
             'Content-Type': file.type || 'application/octet-stream'
           },
           body: file
         });
-        if (!res.ok) throw new Error(`Supabase HTTP ${res.status}`);
+        if (!res.ok) {
+          const detail = (await res.text().catch(() => '')).slice(0, 140);
+          throw new Error(`Supabase HTTP ${res.status}${detail ? ': ' + detail : ''}`);
+        }
         const url = `${base}/storage/v1/object/public/${encodeURIComponent(bucket)}/${encodeURIComponent(path)}`;
         return { id: null, url, kind, name: file.name, startSec: 0, endSec: 0, blind: false, autoPause: true };
       } catch (e) {
-        toast(`Supabase ошибка, сохраняю локально: ${e.message}`);
+        toast(`Supabase ошибка, сохраняю локально: ${e.message}`, 5500);
       }
     }
     if (cfg.backend === 'firebase' && state.fbStorage) {
@@ -1987,11 +2327,16 @@
         pack = JSON.parse(await file.text());
       }
       if (!pack || !Array.isArray(pack.rounds)) return toast('Неверный формат пака');
+      pack = normalizePack(pack);
       pack.id = uid('pack');
       upsertLocalPack(pack);
+      if (state.onlineMode && state.db && getActiveUser()) {
+        await savePackToCloud(pack, { silent: true, keepUpdatedAt: true });
+      }
       if (!$('editorModal').classList.contains('hidden')) openEditor(pack);
       else renderLibraryLocal();
-      toast(`Импортирован пак: ${pack.title}`);
+      const localMediaCnt = countLocalOnlyMedia(pack);
+      toast(`Импортирован пак: ${pack.title}${localMediaCnt ? ` (локальных медиа: ${localMediaCnt})` : ''}`);
     } catch (e) {
       toast(`Ошибка импорта: ${e.message}`);
     }
@@ -2206,7 +2551,14 @@
       const val = e.target.value.trim();
       if (!val && !q.media?.id) { q.media = null; renderInspPreview(null); return; }
       ensureMedia().url = val;
-      if (val) q.media.name = val.split('/').pop().slice(0, 40);
+      if (val) {
+        q.media.name = val.split(/[?#]/)[0].split('/').pop().slice(0, 40);
+        const guessed = detectKindFromUrlOrName(val, '');
+        if (guessed) {
+          q.media.kind = guessed;
+          $('inspMediaKind').value = guessed;
+        }
+      }
       renderInspPreview(q.media);
     };
     $('inspMediaKind').onchange = (e) => { ensureMedia().kind = e.target.value; renderInspPreview(q.media); };
@@ -2245,7 +2597,9 @@
       if (!v && !q.answerMedia?.id) { q.answerMedia = null; return; }
       q.answerMedia = q.answerMedia || { id: null, url: '', kind: 'image', name: '' };
       q.answerMedia.url = v;
-      q.answerMedia.name = v.split('/').pop().slice(0, 40);
+      q.answerMedia.name = v.split(/[?#]/)[0].split('/').pop().slice(0, 40);
+      const guessed = detectKindFromUrlOrName(v, '');
+      if (guessed) q.answerMedia.kind = guessed;
     };
     $('inspAnsPickBtn').onclick = () => $('inspAnsFile').click();
     $('inspAnsFile').onchange = async () => {
@@ -2483,6 +2837,9 @@
     $('libNewPackBtn').onclick = () => {
       const np = createEmptyPack('Мой новый пак');
       upsertLocalPack(np);
+      if (state.onlineMode && state.db && getActiveUser()) {
+        savePackToCloud(np, { silent: true, keepUpdatedAt: true });
+      }
       $('libraryModal').classList.add('hidden');
       openEditor(np);
     };
@@ -2509,22 +2866,54 @@
 
     $('edSaveCloudBtn').onclick = async () => {
       if (!state.onlineMode || !state.db) return toast('Подключи Firebase.');
-      if (!state.user) return toast('Сначала войди в аккаунт (Настройки → Аккаунт).');
-      const p = state.edPack;
-      if (!p) return;
-      try {
-        await state.db.ref(`userPacks/${state.user.uid}/${p.id}`).set(packForRoom(p));
-        toast('Пак сохранён в облако!');
-      } catch (e) { handleFbError(e); }
+      const user = getActiveUser();
+      if (!user) return toast('Сначала войди в аккаунт (Настройки → Аккаунт).');
+      if (!state.edPack) return;
+      if ($('edPackTitle')) state.edPack.title = $('edPackTitle').value;
+      if ($('edPackDesc')) state.edPack.description = $('edPackDesc').value;
+      const packToSave = clone(state.edPack);
+      packToSave.updatedAt = Date.now();
+      state.edPack.updatedAt = packToSave.updatedAt;
+      upsertLocalPack(packToSave, { keepUpdatedAt: true });
+      const ok = await savePackToCloud(packToSave, { silent: true, keepUpdatedAt: true });
+      if (ok) {
+        const localMediaCnt = countLocalOnlyMedia(packToSave);
+        toast(localMediaCnt
+          ? `Пак сохранён в облако! Но ${localMediaCnt} медиа хранятся только на этом устройстве.`
+          : 'Пак сохранён локально и в облако!');
+      }
     };
 
     $('savePackBtn').onclick = async () => {
       if (!state.edPack) return;
-      upsertLocalPack(clone(state.edPack));
-      if (state.roomCode && state.view === 'host') {
-        await updateRoom({ pack: packForRoom(state.edPack) });
+      if ($('edPackTitle')) state.edPack.title = $('edPackTitle').value;
+      if ($('edPackDesc')) state.edPack.description = $('edPackDesc').value;
+      const packToSave = clone(state.edPack);
+      packToSave.updatedAt = Date.now();
+      state.edPack.updatedAt = packToSave.updatedAt;
+      upsertLocalPack(packToSave, { keepUpdatedAt: true });
+
+      const user = getActiveUser();
+      let cloudAttempted = false;
+      let cloudOk = false;
+      if (state.onlineMode && state.db && user) {
+        cloudAttempted = true;
+        cloudOk = await savePackToCloud(packToSave, { silent: true, keepUpdatedAt: true });
       }
-      toast('Пак сохранён!');
+      if (state.roomCode && state.view === 'host') {
+        await updateRoom({ pack: packForRoom(packToSave) });
+      }
+
+      if (cloudAttempted && cloudOk) {
+        const localMediaCnt = countLocalOnlyMedia(packToSave);
+        toast(localMediaCnt
+          ? `Пак сохранён и отправлен в облако! (${localMediaCnt} медиа — только локально, загрузи через Supabase для ТВ)`
+          : 'Пак сохранён локально и в облаке!', localMediaCnt ? 5000 : 3200);
+      } else if (cloudAttempted && !cloudOk) {
+        toast('Пак сохранён локально, но в облако не отправился — проверь консоль F12.', 5000);
+      } else {
+        toast('Пак сохранён локально! (Войди в аккаунт для синхронизации в облако)');
+      }
       $('editorModal').classList.add('hidden');
     };
 
@@ -2588,20 +2977,30 @@
     $('authLoginBtn').onclick = async () => {
       if (!state.auth) return toast('Firebase Auth не подключён.');
       try {
-        await state.auth.signInWithEmailAndPassword($('authEmailInput').value.trim(), $('authPassInput').value);
+        const cred = await state.auth.signInWithEmailAndPassword($('authEmailInput').value.trim(), $('authPassInput').value);
         toast('Вход выполнен!');
+        if (cred?.user && state.userPacksSyncedUid !== cred.user.uid && !state.isSyncingCloud) {
+          syncUserPacksWithCloud(cred.user);
+        }
       } catch (e) { toast(`Ошибка входа: ${e.message}`); }
     };
     $('authRegisterBtn').onclick = async () => {
       if (!state.auth) return toast('Firebase Auth не подключён.');
       try {
-        await state.auth.createUserWithEmailAndPassword($('authEmailInput').value.trim(), $('authPassInput').value);
+        const cred = await state.auth.createUserWithEmailAndPassword($('authEmailInput').value.trim(), $('authPassInput').value);
         toast('Аккаунт создан!');
+        if (cred?.user && state.userPacksSyncedUid !== cred.user.uid && !state.isSyncingCloud) {
+          syncUserPacksWithCloud(cred.user);
+        }
       } catch (e) { toast(`Ошибка регистрации: ${e.message}`); }
     };
     $('authLogoutBtn').onclick = async () => {
       if (!state.auth) return;
+      unsubscribeUserPacks();
+      state.userPacksSyncedUid = null;
+      state.cloudSyncText = '';
       await state.auth.signOut();
+      updateAuthUI();
       toast('Вышли из аккаунта');
     };
 
