@@ -33,7 +33,7 @@
 
   // ---------------- STORAGE KEYS ----------------
   const LS = {
-    fbOverride: 'svoya_fb_override_v3', // JSON string or "__LOCAL__"
+    fbOverride: 'svoya_fb_override_v3_1', // JSON string or "__LOCAL__"
     storageCfg: 'svoya_storage_cfg_v3',
     packs: 'svoya_packs_v3',
     activePackId: 'svoya_active_pack_id_v3',
@@ -232,8 +232,12 @@
   }
 
   // ---------------- CONFIG & FIREBASE ----------------
+  function getRootConfig() {
+    return window.SVOYA_CONFIG || window.SVOYA_DEFAULT_CONFIG || {};
+  }
+
   function getDefaultFirebaseCfg() {
-    return window.SVOYA_DEFAULT_CONFIG?.firebase || null;
+    return getRootConfig().firebase || null;
   }
 
   function getActiveFirebaseCfg() {
@@ -249,8 +253,12 @@
   }
 
   function getStorageCfg() {
-    const base = window.SVOYA_DEFAULT_CONFIG?.storage || {
-      backend: 'auto', supabaseUrl: '', supabaseAnonKey: '', supabaseBucket: 'svoya-media'
+    const root = getRootConfig();
+    const base = {
+      backend: root.storage?.backend || root.storageBackend || 'auto',
+      supabaseUrl: root.storage?.supabaseUrl || root.supabase?.url || '',
+      supabaseAnonKey: root.storage?.supabaseAnonKey || root.supabase?.anonKey || '',
+      supabaseBucket: root.storage?.supabaseBucket || root.supabase?.bucket || 'svoya-media'
     };
     try {
       const saved = JSON.parse(safeGetLS(LS.storageCfg, '{}'));
@@ -322,9 +330,12 @@
       this.voices = list;
     },
     getCfg() {
+      const root = getRootConfig();
+      const defTamada = root.defaults?.tamadaEnabled ?? root.ai?.tamadaEnabled ?? true;
+      const defVoice = root.defaults?.voiceEnabled ?? root.ai?.voiceEnabled ?? false;
       return {
-        enabled: safeGetLS(LS.tamadaEnabled, String(window.SVOYA_DEFAULT_CONFIG?.ai?.tamadaEnabled ?? true)) !== 'false',
-        voiceEnabled: safeGetLS(LS.voiceEnabled, String(window.SVOYA_DEFAULT_CONFIG?.ai?.voiceEnabled ?? false)) === 'true',
+        enabled: safeGetLS(LS.tamadaEnabled, String(defTamada)) !== 'false',
+        voiceEnabled: safeGetLS(LS.voiceEnabled, String(defVoice)) === 'true',
         apiKey: safeGetLS(LS.tamadaKey, ''),
         model: safeGetLS(LS.tamadaModel, ''),
         persona: safeGetLS(LS.tamadaPersona, 'Ты весёлый, слегка дерзкий ведущий домашней вечеринки «Своя Игра». Отвечай живо на русском, строго 1–2 коротких предложения, без длинных вступлений.'),
