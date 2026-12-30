@@ -1,0 +1,22 @@
+{
+  "rules": {
+    "rooms": {
+      ".read": true,
+      "$roomId": {
+        ".write": true
+      }
+    },
+    "sharedPacks": {
+      ".read": true,
+      "$code": {
+        ".write": true
+      }
+    },
+    "userPacks": {
+      "$uid": {
+        ".read": "auth != null && auth.uid === $uid",
+        ".write": "auth != null && auth.uid === $uid"
+      }
+    }
+  }
+}
